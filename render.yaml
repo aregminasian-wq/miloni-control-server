@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: miloni-control-server
+    runtime: node
+    plan: free
+    buildCommand: npm install --omit=dev
+    startCommand: npm start
+    healthCheckPath: /v1/health
+    autoDeployTrigger: commit

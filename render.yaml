@@ -6,7 +6,7 @@ services:
     buildCommand: npm install --omit=dev
     startCommand: npm start
     healthCheckPath: /v1/health
-    autoDeployTrigger: commit
+    autoDeployTrigger: off
     envVars:
       - key: DATABASE_URL
         fromDatabase:

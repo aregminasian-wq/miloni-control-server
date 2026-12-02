@@ -3,24 +3,41 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import pg from 'pg';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const dataFile = path.join(root, 'data', 'store.json');
 const host = process.env.HOST ?? '0.0.0.0';
 const port = Number(process.env.PORT ?? 8787);
+const pool = process.env.DATABASE_URL ? new pg.Pool({ connectionString: process.env.DATABASE_URL }) : null;
 
 function initialStore() { return { users: [], sessions: [], audit: [] }; }
-function load() {
+async function load() {
+  if (pool) {
+    await pool.query('CREATE TABLE IF NOT EXISTS control_state (state_key text PRIMARY KEY, payload jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now())');
+    const result = await pool.query('SELECT payload FROM control_state WHERE state_key = $1', ['primary']);
+    return result.rowCount ? { ...initialStore(), ...result.rows[0].payload } : initialStore();
+  }
   fs.mkdirSync(path.dirname(dataFile), { recursive: true });
   if (!fs.existsSync(dataFile)) return initialStore();
   try { return { ...initialStore(), ...JSON.parse(fs.readFileSync(dataFile, 'utf8')) }; }
   catch { throw new Error(`Cannot read ${dataFile}`); }
 }
-let db = load();
+let db = initialStore();
+let saveQueue = Promise.resolve();
 function save() {
+  const snapshot = JSON.stringify(db);
+  if (pool) {
+    saveQueue = saveQueue.then(() => pool.query(
+      'INSERT INTO control_state (state_key, payload) VALUES ($1, $2::jsonb) ON CONFLICT (state_key) DO UPDATE SET payload = EXCLUDED.payload, updated_at = now()',
+      ['primary', snapshot],
+    ));
+    return saveQueue;
+  }
   const temp = `${dataFile}.tmp`;
   fs.writeFileSync(temp, JSON.stringify(db, null, 2));
   fs.renameSync(temp, dataFile);
+  return Promise.resolve();
 }
 function now() { return new Date().toISOString(); }
 function id() { return crypto.randomUUID(); }
@@ -103,7 +120,7 @@ const server = http.createServer(async (request, response) => {
       db.users.push(user);
       const session = issueSession(user, input.hwid, ip);
       audit(user.username, 'register', user.username, owner ? 'bootstrap admin' : 'user');
-      save();
+      await save();
       return json(response, 201, allowed(user, session));
     }
     if (route === 'POST /v1/auth/login') {
@@ -119,7 +136,7 @@ const server = http.createServer(async (request, response) => {
       device.lastSeen = now();
       const session = issueSession(user, input.hwid, ip);
       audit(user.username, 'login', user.username);
-      save();
+      await save();
       return json(response, 200, allowed(user, session));
     }
     if (route === 'POST /v1/auth/hwid-status') {
@@ -132,12 +149,12 @@ const server = http.createServer(async (request, response) => {
       const auth = activeSession(request);
       if (!auth || input.hwid !== auth.session.hwid) return json(response, 401, denied('Session expired'));
       auth.session.lastSeen = now(); auth.user.lastSeen = auth.session.lastSeen;
-      if (auth.user.ban) { auth.session.revokedAt = now(); save(); return json(response, 403, denied(`Blocked: ${auth.user.ban.reason || 'no reason supplied'}`)); }
-      save(); return json(response, 200, { ok: true, allowed: true, role: auth.user.role });
+      if (auth.user.ban) { auth.session.revokedAt = now(); await save(); return json(response, 403, denied(`Blocked: ${auth.user.ban.reason || 'no reason supplied'}`)); }
+      await save(); return json(response, 200, { ok: true, allowed: true, role: auth.user.role });
     }
     if (route === 'POST /v1/session/end') {
       const auth = activeSession(request);
-      if (auth) { auth.session.revokedAt = now(); audit(auth.user.username, 'logout', auth.user.username); save(); }
+      if (auth) { auth.session.revokedAt = now(); audit(auth.user.username, 'logout', auth.user.username); await save(); }
       return json(response, 200, { ok: true });
     }
     if (route === 'GET /v1/admin/users') {
@@ -170,10 +187,18 @@ const server = http.createServer(async (request, response) => {
         for (const session of db.sessions) if (session.userId === user.id && !session.revokedAt) session.revokedAt = now();
       }
       audit(auth.user.username, action, user.username, String(input.reason ?? ''));
-      save(); return json(response, 200, { ok: true, user: publicUser(user) });
+      await save(); return json(response, 200, { ok: true, user: publicUser(user) });
     }
     json(response, 404, denied('Route not found'));
   } catch (error) { json(response, 400, denied(error.message)); }
 });
 
-server.listen(port, host, () => console.log(`Control server listening on http://${host}:${port}`));
+async function start() {
+  db = await load();
+  server.listen(port, host, () => console.log(`Control server listening on http://${host}:${port} (${pool ? 'PostgreSQL' : 'local JSON'})`));
+}
+
+start().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});

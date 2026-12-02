@@ -109,6 +109,30 @@ const server = http.createServer(async (request, response) => {
     if (route === 'GET /v1/health') return json(response, 200, { ok: true, time: now() });
     const input = request.method === 'GET' ? {} : await body(request);
     const ip = request.socket.remoteAddress ?? '';
+    if (route === 'POST /v1/auth/enter') {
+      if (!validUsername(input.username)) return json(response, 400, denied('Nickname must contain 3–32 letters, digits, dot, dash, or underscore'));
+      if (!validHwid(input.hwid)) return json(response, 400, denied('Device identifier could not be generated'));
+      let user = db.users.find(item => item.username.toLowerCase() === input.username.toLowerCase());
+      if (!user) {
+        const owner = !db.users.some(item => item.role === 'admin');
+        user = { id: id(), username: input.username, passwordHash: '', role: owner ? 'admin' : 'user',
+          devices: [{ hwid: input.hwid, firstSeen: now(), lastSeen: now() }], createdAt: now(), lastSeen: now(), ban: null };
+        db.users.push(user);
+        audit(user.username, 'create-profile', user.username, owner ? 'bootstrap admin' : 'user');
+      }
+      if (user.ban) return json(response, 403, denied(`Blocked: ${user.ban.reason || 'no reason supplied'}`));
+      let device = user.devices.find(item => item.hwid === input.hwid);
+      if (!device && user.devices.length === 0) {
+        device = { hwid: input.hwid, firstSeen: now(), lastSeen: now() };
+        user.devices.push(device);
+      }
+      if (!device) return json(response, 403, denied('This nickname is linked to another device'));
+      device.lastSeen = now();
+      const session = issueSession(user, input.hwid, ip);
+      audit(user.username, 'enter', user.username);
+      await save();
+      return json(response, 200, allowed(user, session));
+    }
     if (route === 'POST /v1/auth/register') {
       if (!validUsername(input.username)) return json(response, 400, denied('Login must contain 3–32 letters, digits, dot, dash, or underscore'));
       if (!validPassword(input.password)) return json(response, 400, denied('Password must contain 6–128 characters'));
